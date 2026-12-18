@@ -326,6 +326,8 @@ let pinging = false
 let lastStallCheckAt = 0
 /** Bumped by resetSession: a ping, tick or watchdog pass that began under an older value belongs to a session that is gone and must not write into the new one. */
 let generation = 0
+/** Bumped when a tick begins or is superseded by cancel()/schedule(), so an older suspended tick yields without mutating state or pinging. */
+let tickSeq = 0
 /** Bumped by resetSession and by every disarm: a stall message prepared under an older value must not be sent. */
 let epoch_ = 0
 /** Stall messages this plugin has submitted, mapped to the epoch they were prepared in. The prompt.submit hook drops one whose epoch is no longer current. */
@@ -373,11 +375,12 @@ async function ensureSession($: EngineInterface) {
 // The file is written beside its final name and moved over it, so a reader never sees half a file.
 // On any failure the temp file is removed and `<name>.error.json` records it; the next good write deletes that file.
 function persist($: EngineInterface) {
+  const gen = generation
   writes = writes.then(async () => {
-    if (!s.sid) return
+    if (!s.sid || gen !== generation) return
     try {
       const home = await $.env.get('HOME')
-      if (!home) return
+      if (!home || !s.sid || gen !== generation) return
       const dir = `${home}/.claude/bun-warmer`
       const safe = safeName(s.sid)
       const tmp = `${dir}/.${safe}.json.tmp`
@@ -385,6 +388,7 @@ function persist($: EngineInterface) {
       const errPath = `${dir}/${safe}.error.json`
       const sid = s.sid
       const now = await $.clock.now()
+      if (gen !== generation) return
       let failure: string | null = null
       try {
         await $.fs.write(tmp, JSON.stringify(stateFile(s, now), null, 2) + '\n')
@@ -403,6 +407,7 @@ function persist($: EngineInterface) {
         } catch (err) {
           $.ui.log(`bun-warmer: could not write the error file either (${err instanceof Error ? err.message : String(err)})`)
         }
+        if (gen !== generation) return
         if (errWritten) {
           errorFileWritten = true
           durabilityNote = null
@@ -410,6 +415,7 @@ function persist($: EngineInterface) {
           // Nothing durable says the write failed, so an old final file would pass for current. Remove it.
           let removed = false
           try { removed = (await $.process.run(['rm', '-f', final])).exitCode === 0 } catch { /* handled below */ }
+          if (gen !== generation) return
           if (removed) {
             durabilityNote = null
             $.ui.log('bun-warmer: removed the old state file so it cannot pass for current')
@@ -420,11 +426,13 @@ function persist($: EngineInterface) {
           status($, now)
         }
       } else {
+        if (gen !== generation) return
         if (durabilityNote) { durabilityNote = null; status($, now) }
         if (errorFileWritten) {
           // The flag clears only when the file is really gone; otherwise the next write retries the removal.
           let gone = false
           try { gone = (await $.process.run(['rm', '-f', errPath])).exitCode === 0 } catch { /* retried on the next write */ }
+          if (gen !== generation) return
           if (gone) errorFileWritten = false
           else $.ui.log('bun-warmer: could not remove the old error file; will retry on the next write')
         }
@@ -534,6 +542,7 @@ function stallText(): string {
 }
 
 function cancel() {
+  tickSeq++
   if (timer) timer.cancel()
   timer = null
 }
@@ -553,6 +562,7 @@ function schedule($: EngineInterface, now: number) {
 }
 
 async function disarm($: EngineInterface, why: string) {
+  const gen = generation
   cancel()
   stopStall()
   epoch_++
@@ -561,6 +571,7 @@ async function disarm($: EngineInterface, why: string) {
   s.stalled = []
   s.note = why
   const now = await $.clock.now()
+  if (gen !== generation) return
   status($, now)
   await persist($)
 }
@@ -909,24 +920,32 @@ function stopStall() {
   stallTimer = null
 }
 
-/** True when the cache is still warm and the minimum spacing since the last activity or attempt has passed. */
+/** True when the cache is still warm, any deferral has elapsed, and the minimum spacing since the last activity or attempt has passed. */
 function readyToPing(now: number): boolean {
   const base = Math.max(s.lastActivityAt, s.lastPingAt)
   const warmAt = lastWarmAt(s)
-  return Boolean(base && warmAt && now - warmAt < COLD_AFTER_MS && now - base >= s.intervalMs - 1000)
+  return Boolean(base && warmAt && now - warmAt < COLD_AFTER_MS && now - base >= s.intervalMs - 1000 && now >= s.notBefore)
 }
 
 async function tick($: EngineInterface) {
   timer = null
   if (!s.armed) return
   const gen = generation
+  const myTick = ++tickSeq
+  const liveTick = () => gen === generation && s.armed && myTick === tickSeq
   let now = await $.clock.now()
-  if (gen !== generation || !s.armed) return
+  if (!liveTick()) return
   if (now >= s.expiresAt) {
     // Subagents working or turns still arriving mean the session is busy, not finished.
     const capAt = s.windowStartAt + s.maxMs
     if (now >= capAt) return disarm($, `maximum of ${fmtDur(s.maxMs)} reached`)
-    if (now - s.lastActivityAt < s.intervalMs || await hasActiveAgents($)) return arm($, now, true)
+    if (now - s.lastActivityAt < s.intervalMs) return arm($, now, true)
+    const busy = await hasActiveAgents($)
+    if (!liveTick()) return
+    now = await $.clock.now()
+    if (!liveTick()) return
+    if (now >= capAt) return disarm($, `maximum of ${fmtDur(s.maxMs)} reached`)
+    if (busy || now - s.lastActivityAt < s.intervalMs) return arm($, now, true)
     return disarm($, 'window expired')
   }
   if (pinging) {
@@ -953,12 +972,21 @@ async function tick($: EngineInterface) {
     return
   }
   // Claude Code decides the TTL per request, so a changed setting, variable or login counts from the next ping on.
-  await updateCacheTtl($)
-  await refreshCtx($)
-  if (gen !== generation || !s.armed) return
+  await updateCacheTtl($, liveTick)
+  if (!liveTick()) return
+  await refreshCtx($, liveTick)
+  if (!liveTick()) return
   now = await $.clock.now()
-  if (gen !== generation || !s.armed) return
+  if (!liveTick()) return
   if (pinging || now >= s.expiresAt || !readyToPing(now)) {
+    schedule($, now)
+    status($, now)
+    await persist($)
+    return
+  }
+  if (s.ctx < s.minTokens) {
+    s.skippedSmall++
+    s.notBefore = now + s.intervalMs
     schedule($, now)
     status($, now)
     await persist($)
@@ -1046,11 +1074,14 @@ async function isListedAgent($: EngineInterface, id: string): Promise<boolean> {
 }
 
 async function activity($: EngineInterface, human: boolean, agentId?: string) {
+  const gen = generation
   const now = await $.clock.now()
+  if (gen !== generation) return
   // The ping's own model call is not the session's activity: lastActivityAt tells a reader when work last happened.
   // The API stamps no marker on a fork's events, so inside the ping window an event with no agentId is taken for the ping's;
   // one carrying the id of a listed subagent is that subagent's own work and counts.
   if (pinging && !human && !(agentId && await isListedAgent($, agentId))) return
+  if (gen !== generation) return
   s.lastActivityAt = now
   s.notBefore = 0
   if (human) return arm($, now)
@@ -1072,21 +1103,29 @@ export function planUsageNote(limits: Array<{ kind: string; percentUsed: number 
   return null
 }
 
-async function refreshCtx($: EngineInterface) {
+async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean) {
+  const gen = generation
+  const valid = stillCurrent ?? (() => gen === generation)
+  if (!valid()) return
+  let live = 0
   let limits: Array<{ kind: string; percentUsed: number }> | null = null
   try {
     const u = await $.session.usage()
-    const live = u.context.tokens
-    if (live && live > 0) s.ctx = live
+    if (u.context.tokens && u.context.tokens > 0) live = u.context.tokens
     limits = Array.isArray(u.rateLimits) ? u.rateLimits : []
   } catch { /* usage is advisory; no reading means no proof of the plan hour */ }
+  if (!valid()) return
+  if (live > 0) s.ctx = live
   s.planNote = s.cacheTtlWhy === SUBSCRIPTION_DEFAULT ? planUsageNote(limits) : null
 }
 
 /** Re-reads the main cache's lifetime into the state, unless a ping already proved this session is not on the hour. */
-async function updateCacheTtl($: EngineInterface) {
-  if (s.ttlLatched) return
+async function updateCacheTtl($: EngineInterface, stillCurrent?: () => boolean) {
+  const gen = generation
+  const valid = stillCurrent ?? (() => gen === generation)
+  if (!valid() || s.ttlLatched) return
   const ttl = await readCacheTtl($)
+  if (!valid() || s.ttlLatched) return
   s.cacheTtl = ttl.ttl
   s.cacheTtlWhy = ttl.why
 }
@@ -1259,27 +1298,41 @@ export const register: Register = (on, options) => {
     if (!e.agentId) mainTurns.delete(e.turnId)
     const r = await next(e)
     await ensureSession($)
-    touchAgent(e.agentId, await $.clock.now())
+    const gen = generation
+    const now = await $.clock.now()
+    if (gen !== generation) return r
+    touchAgent(e.agentId, now)
     await refreshCtx($)
+    if (gen !== generation) return r
     await activity($, false, e.agentId)
     return r
   })
 
   on('tool.call', async ($, e, next) => {
     try { await ensureSession($) } catch { /* the id is advisory here */ }
+    const gen = generation
     const key = e.agentId ?? ''
-    try { touchAgent(e.agentId, await $.clock.now()) } catch { /* a stall clock must never block a tool call */ }
+    try {
+      const now = await $.clock.now()
+      if (gen === generation) touchAgent(e.agentId, now)
+    } catch { /* a stall clock must never block a tool call */ }
+    if (gen !== generation) return next(e)
     inFlight.set(key, (inFlight.get(key) ?? 0) + 1)
     try {
       return await next(e)
     } finally {
-      const left = (inFlight.get(key) ?? 1) - 1
-      if (left > 0) inFlight.set(key, left); else inFlight.delete(key)
-      // Completion is activity too: the clock restarts when the tool ends, not only when it began.
-      try {
-        touchAgent(e.agentId, await $.clock.now())
-        await activity($, false, e.agentId)
-      } catch { /* never fail a tool call over bookkeeping */ }
+      if (gen === generation) {
+        const left = (inFlight.get(key) ?? 1) - 1
+        if (left > 0) inFlight.set(key, left); else inFlight.delete(key)
+        // Completion is activity too: the clock restarts when the tool ends, not only when it began.
+        try {
+          const now = await $.clock.now()
+          if (gen === generation) {
+            touchAgent(e.agentId, now)
+            await activity($, false, e.agentId)
+          }
+        } catch { /* never fail a tool call over bookkeeping */ }
+      }
     }
   })
 }

@@ -9,24 +9,31 @@ const at = (y: number, mo: number, d: number, h: number, mi = 0) => new Date(y, 
 function world(on: On, env: Record<string, string> = {}) {
   const status: Array<string | undefined> = []
   const uiCalls: Array<string | undefined> = []
+  const bySid = new Map<string, Record<string, unknown>>()
+  let sid = 'S1'
   on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/t' : env[e.name] }))
   let last: Record<string, unknown> = {}
-  on('fs.write', ($, e) => { try { const j = JSON.parse(e.text); if (j.statusText && e.path.endsWith('.tmp')) { status.push(j.statusText); last = j } } catch { /* not the state file */ } return { value: undefined } })
+  on('fs.write', ($, e) => { try { const j = JSON.parse(e.text); if (j.statusText && e.path.endsWith('.tmp')) { status.push(j.statusText); last = j; if (typeof j.sessionId === 'string') bySid.set(j.sessionId, j) } } catch { /* not the state file */ } return { value: undefined } })
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'S1' }))
-  on('session.authorize', () => ({ value: { handle: 'h', kind: 'bearer' } }))
+  on('session.id', () => ({ value: sid }))
+  let authHook: (() => Promise<{ handle: string; kind: 'bearer' | 'api-key' } | null>) | null = null
+  on('session.authorize', async () => ({ value: authHook ? await authHook() : { handle: 'h', kind: 'bearer' } }))
   on('session.messages', () => ({ value: [{ role: 'user', text: 'hi', toolUses: [] }] as never }))
-  let usageHook: (() => Promise<void>) | null = null
+  let usageHook: (() => Promise<{ tokens?: number; rateLimits?: Array<{ kind: string; percentUsed: number }> } | void>) | null = null
   on('session.usage', async () => {
-    if (usageHook) await usageHook()
-    return { value: { startedAt: 0, context: { window: 1000000, tokens: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] } }
+    const over = usageHook ? await usageHook() : undefined
+    const tokens = over && 'tokens' in over && over.tokens !== undefined ? over.tokens : 200000
+    const rateLimits = over && 'rateLimits' in over && over.rateLimits !== undefined ? over.rateLimits : [{ kind: 'five_hour', percentUsed: 10 }]
+    return { value: { startedAt: 0, context: { window: 1000000, tokens }, rateLimits } }
   })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
-  on('agent.list', () => ({ value: [] as never }))
+  let agentsHook: (() => Promise<Array<{ id: string; status: string }>>) | null = null
+  on('agent.list', async () => ({ value: (agentsHook ? await agentsHook() : []) as never }))
   on('ui.status', ($, e) => { uiCalls.push(e.text); return { value: undefined } })
   on('ui.log', () => ({ value: undefined }))
   on('turn.complete', ($, e) => ({ text: e.answer }))
+  on('turn.step', async function* ($, e) { return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never })
   on('prompt.submit', ($, e) => ({ text: e.text }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   let forkCalls = 0
@@ -39,9 +46,12 @@ function world(on: On, env: Record<string, string> = {}) {
   return {
     status, uiCalls,
     forks: () => forkCalls,
-    state: () => last,
+    state: (id?: string) => (id ? bySid.get(id) ?? {} : last),
+    setSid: (id: string) => { sid = id },
     onFork: (f: (n: number) => Promise<void>) => { forkHook = f },
-    onUsage: (f: () => Promise<void>) => { usageHook = f },
+    onUsage: (f: () => Promise<{ tokens?: number; rateLimits?: Array<{ kind: string; percentUsed: number }> } | void>) => { usageHook = f },
+    onAuth: (f: () => Promise<{ handle: string; kind: 'bearer' | 'api-key' } | null>) => { authHook = f },
+    onAgents: (f: () => Promise<Array<{ id: string; status: string }>>) => { agentsHook = f },
   }
 }
 
@@ -339,6 +349,123 @@ describe('status line: state, time left, next ping', () => {
     await clock.advance(500)
     expect(w.forks()).toBe(0)
     expect(w.state().armed).toBe(false)
+  })
+
+  test('overlapping tick paused in refreshCtx respects quiet-hours notBefore set by a newer tick', async ($, on) => {
+    // Active hours 23:00-22:00 (so 22:00-22:59 is quiet); 10m interval.
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 22, 40) })
+    const w = world(on, { BUN_WARMER_INTERVAL_MIN: '10', BUN_WARMER_ACTIVE_START: '23', BUN_WARMER_ACTIVE_END: '22' })
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 22:40: tick due 22:50
+    let release!: () => void
+    let held = false
+    w.onUsage(() => {
+      if (held) return Promise.resolve()
+      held = true
+      return new Promise<void>(res => { release = res })
+    })
+    await clock.advance(11 * MIN) // 22:51: 22:50 tick suspended in refreshCtx()
+    expect(held).toBe(true)
+    expect(w.forks()).toBe(0)
+    await clock.advance(5 * MIN) // 22:56: /bunwarm on schedules a second tick
+    await $.command.run({ command: 'bunwarm', args: 'on', origin: composer } as never)
+    await clock.advance(2000) // 22:56:02: second tick runs, skips for quiet hours, sets notBefore to 23:06:01
+    expect(w.forks()).toBe(0)
+    const promised = w.state().nextPingAtEpochMs as number
+    expect(promised).toBeGreaterThanOrEqual(at(2026, 10, 14, 23, 6))
+    await clock.advance(5 * MIN) // 23:01:02: now active hours, 5m before promised 23:06:01
+    release()
+    await clock.advance(500)
+    // First tick resuming at 23:01 must NOT send before the promised 23:06:01 deferral.
+    expect(w.forks()).toBe(0)
+    expect(w.state().nextPingAtEpochMs).toBe(promised)
+    await clock.advance(6 * MIN) // 23:07:02: past 23:06:01, promised ping now goes out
+    expect(w.forks()).toBe(1)
+    expect((w.state().lastPing as { atEpoch: number }).atEpoch).toBeGreaterThanOrEqual(Math.floor(promised / 1000))
+  })
+
+  test('old session tick paused in refreshCtx does not write its context or plan note into the new session', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00 in S1 (200k tokens, 10% usage)
+    let release!: () => void
+    let held = false
+    w.onUsage(() => {
+      if (held) return Promise.resolve({ tokens: 0, rateLimits: [{ kind: 'five_hour', percentUsed: 5 }] })
+      held = true
+      return new Promise(res => {
+        release = () => res({ tokens: 200000, rateLimits: [{ kind: 'five_hour', percentUsed: 100 }] })
+      })
+    })
+    await clock.advance(51 * MIN) // 10:51: S1 tick suspended inside session.usage()
+    expect(held).toBe(true)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } } as never)
+    w.setSid('S2')
+    await $.prompt.submit({ text: 'fresh start', wait: false, origin: composer })
+    expect(w.state('S2').contextTokens).toBeNull()
+    expect(w.state('S2').planUsageNote).toBeNull()
+    release() // S1's old usage (200k tokens, 100% usage credits) resolves now
+    await clock.advance(500)
+    // Trigger a state-file flush in S2 without calling refreshCtx so any stale mutation shows up.
+    for await (const _ of $.turn.step({ turnId: 't2', index: 0, model: 'm', messageCount: 1 } as never)) { /* drain */ }
+    expect(w.state('S2').contextTokens).toBeNull()
+    expect(w.state('S2').planUsageNote).toBeNull()
+    expect(w.state('S2').statusText).toMatch(/context size unknown, not pinging/)
+    expect(w.forks()).toBe(0)
+  })
+
+  test('old session tick paused in updateCacheTtl does not overwrite the new session cacheTtl', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00 in S1 (bearer -> 1h)
+    let release!: () => void
+    let held = false
+    w.onAuth(() => {
+      if (held) return Promise.resolve({ handle: 'h', kind: 'bearer' })
+      held = true
+      return new Promise(res => {
+        release = () => res({ handle: 'h', kind: 'api-key' })
+      })
+    })
+    await clock.advance(51 * MIN) // 10:51: S1 tick suspended inside updateCacheTtl()
+    expect(held).toBe(true)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } } as never)
+    w.setSid('S2')
+    await $.prompt.submit({ text: 'fresh start', wait: false, origin: composer })
+    await $.turn.complete(answer()) // S2 is warm on 1h bearer cache
+    expect(w.state('S2').cacheTtl).toBe('1h')
+    release() // S1's stale api-key (5m) auth resolves now
+    await clock.advance(500)
+    for await (const _ of $.turn.step({ turnId: 't2', index: 0, model: 'm', messageCount: 1 } as never)) { /* drain */ }
+    expect(w.state('S2').cacheTtl).toBe('1h')
+    await clock.advance(51 * MIN) // S2's own ping must still go out
+    expect(w.forks()).toBe(1)
+  })
+
+  test('old session expiry tick paused in hasActiveAgents does not disarm the new session', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on, { BUN_WARMER_WINDOW_HOURS: '3' })
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00 in S1, expires 13:00
+    let release!: () => void
+    let held = false
+    const expiry = at(2026, 10, 14, 13, 0)
+    w.onAgents(() => {
+      if (held || clock.now() < expiry) return Promise.resolve([])
+      held = true
+      return new Promise(res => { release = () => res([]) })
+    })
+    await clock.advance(3 * 60 * MIN + 1 * MIN) // 13:01: S1 expiry tick suspended in hasActiveAgents()
+    expect(held).toBe(true)
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } } as never)
+    w.setSid('S2')
+    await $.prompt.submit({ text: 'fresh start', wait: false, origin: composer })
+    expect(w.state('S2').armed).toBe(true)
+    release() // S1's hasActiveAgents resolves false
+    await clock.advance(500)
+    expect(w.state('S2').armed).toBe(true)
   })
 })
 
