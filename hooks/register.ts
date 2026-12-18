@@ -458,16 +458,18 @@ function nextPingAt(st: State): number {
  * The moment tick() will actually send the next ping, or 0 with the reason it will not.
  * Follows tick()'s own quiet-hours push without mutating state, so the status line and the scheduler cannot disagree.
  */
-function nextSendAt(st: State): { at: number; why: 'send' | 'cold' | 'quiet' | 'window' } {
+function nextSendAt(st: State, now: number): { at: number; why: 'send' | 'cold' | 'quiet' | 'window' } {
   let cur = st
   let deferred = false
   for (let i = 0; i < 4; i++) {
     const due = nextPingAt(cur)
     if (!due) return { at: 0, why: deferred ? 'quiet' : 'cold' }
-    if (due >= cur.expiresAt) return { at: 0, why: 'window' }
-    if (!isQuiet(due, cur)) return { at: due, why: 'send' }
+    const t = Math.max(due, now)
+    if (t >= cur.expiresAt) return { at: 0, why: 'window' }
+    if (t >= lastWarmAt(cur) + COLD_AFTER_MS) return { at: 0, why: deferred ? 'quiet' : 'cold' }
+    if (!isQuiet(t, cur)) return { at: t, why: 'send' }
     deferred = true
-    cur = { ...cur, notBefore: quietDeferral(due, cur) }
+    cur = { ...cur, notBefore: quietDeferral(t, cur) }
   }
   return { at: 0, why: 'quiet' }
 }
@@ -503,7 +505,7 @@ function describe(now: number): { text: string; state: string; pingAt: number } 
   else if (s.ctx < s.minTokens) next = s.ctx ? `context under ${s.minTokens.toLocaleString('en-US')} tokens, not pinging` : 'context size unknown, not pinging'
   else if (pinging) next = 'ping sent, waiting for its answer'
   else {
-    const send = nextSendAt(s)
+    const send = nextSendAt(s, now)
     if (send.why === 'cold') next = `${isQuiet(now) ? 'quiet hours, ' : ''}no ping before the cache goes cold in ${fmtDur(warmAt + COLD_AFTER_MS - now)}`
     else if (send.why === 'window') next = 'no ping before the window ends'
     else if (send.why === 'quiet') next = 'quiet hours, no ping before the cache goes cold'
@@ -543,8 +545,9 @@ function schedule($: EngineInterface, now: number) {
   const coldAt = warmAt ? warmAt + COLD_AFTER_MS : 0
   // A cold cache is not pinged: that would pay the full rewrite. A ping that would land at or after coldAt (a failed ping's
   // retry, or one pushed back by quiet hours) is not scheduled; the timer wakes at coldAt so the status line turns cold, then only expiry is watched until activity returns.
+  // While a ping is in flight, do not wake for another ping (its own return calls schedule() again); only wake for coldAt or expiry.
   // A ping skipped for quiet hours leaves notBefore: the next one waits for active hours or the normal interval, whichever is later.
-  const pingAt = !warmAt || now >= coldAt ? s.expiresAt : (nextPingAt(s) || coldAt)
+  const pingAt = !warmAt || now >= coldAt ? s.expiresAt : pinging ? coldAt : (nextPingAt(s) || coldAt)
   const due = Math.min(pingAt, s.expiresAt)
   timer = $.clock.after(Math.max(1000, due - now), () => { tick($).catch(err => safeLog($, `tick failed (${errText(err)})`)) })
 }
@@ -906,12 +909,19 @@ function stopStall() {
   stallTimer = null
 }
 
+/** True when the cache is still warm and the minimum spacing since the last activity or attempt has passed. */
+function readyToPing(now: number): boolean {
+  const base = Math.max(s.lastActivityAt, s.lastPingAt)
+  const warmAt = lastWarmAt(s)
+  return Boolean(base && warmAt && now - warmAt < COLD_AFTER_MS && now - base >= s.intervalMs - 1000)
+}
+
 async function tick($: EngineInterface) {
   timer = null
   if (!s.armed) return
   const gen = generation
-  const now = await $.clock.now()
-  if (gen !== generation) return
+  let now = await $.clock.now()
+  if (gen !== generation || !s.armed) return
   if (now >= s.expiresAt) {
     // Subagents working or turns still arriving mean the session is busy, not finished.
     const capAt = s.windowStartAt + s.maxMs
@@ -920,14 +930,14 @@ async function tick($: EngineInterface) {
     return disarm($, 'window expired')
   }
   if (pinging) {
-    // A ping is still out (slow API): look again later rather than lose the schedule.
+    // A ping is still out (slow API): keep coldAt/expiry scheduled and refresh the status line if the cache went cold.
     schedule($, now)
+    status($, now)
+    await persist($)
     return
   }
   // Spacing counts every attempt; warm or cold counts only activity and good pings (lastWarmAt), so a failed ping never earns a retry into a cold cache.
-  const base = Math.max(s.lastActivityAt, s.lastPingAt)
-  const warmAt = lastWarmAt(s)
-  if (!base || !warmAt || now - warmAt >= COLD_AFTER_MS || now - base < s.intervalMs - 1000) {
+  if (!readyToPing(now)) {
     schedule($, now)
     status($, now)
     await persist($)
@@ -945,7 +955,15 @@ async function tick($: EngineInterface) {
   // Claude Code decides the TTL per request, so a changed setting, variable or login counts from the next ping on.
   await updateCacheTtl($)
   await refreshCtx($)
-  if (gen !== generation) return
+  if (gen !== generation || !s.armed) return
+  now = await $.clock.now()
+  if (gen !== generation || !s.armed) return
+  if (pinging || now >= s.expiresAt || !readyToPing(now)) {
+    schedule($, now)
+    status($, now)
+    await persist($)
+    return
+  }
   if (!hourCache(s)) {
     schedule($, now)
     status($, now)

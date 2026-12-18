@@ -17,7 +17,11 @@ function world(on: On, env: Record<string, string> = {}) {
   on('session.id', () => ({ value: 'S1' }))
   on('session.authorize', () => ({ value: { handle: 'h', kind: 'bearer' } }))
   on('session.messages', () => ({ value: [{ role: 'user', text: 'hi', toolUses: [] }] as never }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1000000, tokens: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] } }))
+  let usageHook: (() => Promise<void>) | null = null
+  on('session.usage', async () => {
+    if (usageHook) await usageHook()
+    return { value: { startedAt: 0, context: { window: 1000000, tokens: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] } }
+  })
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('agent.list', () => ({ value: [] as never }))
   on('ui.status', ($, e) => { uiCalls.push(e.text); return { value: undefined } })
@@ -32,7 +36,13 @@ function world(on: On, env: Record<string, string> = {}) {
     if (forkHook) await forkHook(n)
     return { value: { isAnswered: true, text: 'warm', usage: { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 200000, cache_creation_input_tokens: 10 } } as never }
   })
-  return { status, uiCalls, forks: () => forkCalls, state: () => last, onFork: (f: (n: number) => Promise<void>) => { forkHook = f } }
+  return {
+    status, uiCalls,
+    forks: () => forkCalls,
+    state: () => last,
+    onFork: (f: (n: number) => Promise<void>) => { forkHook = f },
+    onUsage: (f: () => Promise<void>) => { usageHook = f },
+  }
 }
 
 const start = { surface: null, isInteractive: false, cwd: '/work' } as const
@@ -220,6 +230,115 @@ describe('status line: state, time left, next ping', () => {
     expect(w.forks()).toBe(1)
     await clock.advance(11 * MIN) // 13:01, past expiry
     expect(w.forks()).toBe(1)
+  })
+
+  test('F1: an overdue ping answered inside quiet hours does not promise a ping and sends no second fork before quiet hours end', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 22, 0) })
+    const w = world(on, { BUN_WARMER_INTERVAL_MIN: '10', BUN_WARMER_WINDOW_HOURS: '12', BUN_WARMER_MAX_HOURS: '24' })
+    let release!: () => void
+    w.onFork(n => n === 1 ? new Promise<void>(res => { release = res }) : Promise.resolve())
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 22:00, ping due 22:10, quiet starts 23:00
+    await clock.advance(11 * MIN) // 22:11: 22:10 ping is in flight
+    expect(w.forks()).toBe(1)
+    await clock.advance(54 * MIN) // 23:05: in quiet hours, cache warm until 23:10, nextPingAt 22:20 is past
+    release()
+    await clock.advance(500)
+    expect(w.status.at(-1)).not.toMatch(/ping in/)
+    expect(w.state().nextPingAt).toBeNull()
+    expect(w.status.at(-1)).toMatch(/quiet hours|cold/)
+    expect(w.forks()).toBe(1)
+    await clock.advance(6 * 60 * MIN + 53 * MIN) // 05:58, still before quiet hours end at 06:00
+    expect(w.forks()).toBe(1)
+    expect(w.status.at(-1)).toMatch(/quiet hours|cold/)
+    expect(w.state().nextPingAt).toBeNull()
+  })
+
+  test('F3: an in-flight ping with a due timer does not spin every second, turns cold at coldAt, and resumes after release', async ($, on) => {
+    let afterCalls = 0
+    const spyOn = ((ev: string, fn: (...a: unknown[]) => unknown) => on(ev as never, (ev === 'clock.after' ? ((...a: unknown[]) => { afterCalls++; return fn(...a) }) : fn) as never)) as On
+    const clock = mock.clock(spyOn, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on, { BUN_WARMER_INTERVAL_MIN: '10' })
+    let release!: () => void
+    w.onFork(n => n === 1 ? new Promise<void>(res => { release = res }) : Promise.resolve())
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00
+    await clock.advance(11 * MIN) // 10:11: 10:10 ping started and held
+    expect(w.forks()).toBe(1)
+    await $.prompt.submit({ text: 'hi', wait: false, origin: composer }) // 10:11: arm -> schedule
+    await clock.advance(10 * MIN) // 10:21: previous ping interval elapsed while fork #1 is still out
+    const writesAt1021 = w.status.length
+    const timersAt1021 = afterCalls
+    await clock.advance(9 * MIN) // 10:30: fork #1 still held
+    expect(w.status.length - writesAt1021).toBeLessThan(10)
+    expect(afterCalls - timersAt1021).toBeLessThan(10)
+    expect(w.forks()).toBe(1)
+    release()
+    await clock.advance(500)
+    expect(w.state().nextPingAt).not.toBeNull()
+    await clock.advance(2000) // overdue 10:21 ping fires within ~1s after release
+    expect(w.forks()).toBe(2)
+    expect(w.status.at(-1)).toMatch(/ · ping in 10m$/)
+  })
+
+  test('F3 (coldAt): a ping still in flight past coldAt updates the status line to cold without spinning', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on, { BUN_WARMER_INTERVAL_MIN: '10' })
+    let release!: () => void
+    w.onFork(n => n === 1 ? new Promise<void>(res => { release = res }) : Promise.resolve())
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00
+    await clock.advance(11 * MIN) // 10:11: 10:10 ping held
+    await $.prompt.submit({ text: 'hi', wait: false, origin: composer }) // 10:11: warm until 11:11
+    await clock.advance(61 * MIN) // 11:12: past coldAt while fork #1 is still held
+    expect(w.status.at(-1)).toMatch(/^bun-warmer · cold · .* · cache cold, waiting for activity$/)
+    expect(w.forks()).toBe(1)
+    release()
+    await clock.advance(500)
+  })
+
+  test('F4a: tick re-reads the clock after its awaits and skips a ping when the cache went cold in the meantime', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00, interval 50, cold 11:00
+    let release!: () => void
+    let held = false
+    w.onUsage(() => {
+      if (held) return Promise.resolve()
+      held = true
+      return new Promise<void>(res => { release = res })
+    })
+    await clock.advance(51 * MIN) // 10:51: 10:50 tick suspended in session.usage
+    expect(held).toBe(true)
+    expect(w.forks()).toBe(0)
+    await clock.advance(10 * MIN) // 11:01: cache went cold at 11:00
+    release()
+    await clock.advance(500)
+    expect(w.forks()).toBe(0)
+    expect(w.status.at(-1)).toMatch(/^bun-warmer · cold · .* · cache cold, waiting for activity$/)
+    expect(w.state().nextPingAt).toBeNull()
+  })
+
+  test('F4b: /bunwarm off while tick awaits session.usage stops the ping when the await resolves', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00
+    let release!: () => void
+    let held = false
+    w.onUsage(() => {
+      if (held) return Promise.resolve()
+      held = true
+      return new Promise<void>(res => { release = res })
+    })
+    await clock.advance(51 * MIN) // 10:51: 10:50 tick suspended in session.usage
+    expect(held).toBe(true)
+    await $.command.run({ command: 'bunwarm', args: 'off', origin: composer } as never)
+    release()
+    await clock.advance(500)
+    expect(w.forks()).toBe(0)
+    expect(w.state().armed).toBe(false)
   })
 })
 
