@@ -122,6 +122,8 @@ type State = {
   statusState: string
   nextPingAt: number
   ctx: number
+  /** True after a main-session session.compact until a non-aborted main-agent answer reports fresh usage; persisted so a plugin reload cannot restore stale pre-compaction tokens. */
+  ctxUnknownSinceCompact: boolean
   intervalMs: number
   windowMs: number
   /** Context size at or above which a ping goes out and the cold-cache warning shows. */
@@ -202,6 +204,7 @@ export function stateFile(s: State, writtenAt: number): Record<string, unknown> 
     windowHours: s.windowMs / HOUR,
     minTokens: s.minTokens,
     contextTokens: s.ctx || null,
+    ctxUnknownSinceCompact: s.ctxUnknownSinceCompact,
     skippedSmall: s.skippedSmall,
     configWarnings: s.warnings,
     cacheTtl: s.cacheTtl,
@@ -295,7 +298,7 @@ export function bounded(name: string, value: unknown, min: number, max: number, 
 export function freshState(): State {
   return {
     sid: '', armed: false, armedAt: 0, windowStartAt: 0, lastPingAt: 0, lastWarmPingAt: 0, lastActivityAt: 0, expiresAt: 0, refusals: 0, guardDrops: 0,
-    lastPing: null, statusText: '', statusState: 'off', nextPingAt: 0, ctx: 0, intervalMs: 50 * MIN, windowMs: DEFAULT_WINDOW_MIN * MIN, minTokens: DEFAULT_MIN_TOKENS, maxMs: DEFAULT_MAX_HOURS * HOUR, guard: 'warn', ackedAt: 0, note: null,
+    lastPing: null, statusText: '', statusState: 'off', nextPingAt: 0, ctx: 0, ctxUnknownSinceCompact: false, intervalMs: 50 * MIN, windowMs: DEFAULT_WINDOW_MIN * MIN, minTokens: DEFAULT_MIN_TOKENS, maxMs: DEFAULT_MAX_HOURS * HOUR, guard: 'warn', ackedAt: 0, note: null,
     stallMs: 20 * MIN, stallCheckMs: 5 * MIN, stalled: [],
     quietEnabled: true, activeStart: DEFAULT_ACTIVE_START, activeEnd: DEFAULT_ACTIVE_END, skippedQuiet: 0, lastSkippedAt: 0, notBefore: 0, skippedSmall: 0, pulse: null, warnings: [],
     cacheTtl: 'unknown', cacheTtlWhy: 'not read yet', planNote: null, ttlLatched: false, stallPrompt: false, keepDays: DEFAULT_KEEP_DAYS, wakes: 0,
@@ -330,8 +333,6 @@ let generation = 0
 let tickSeq = 0
 /** Bumped by resetSession and session.compact: any context-size read started before compaction must not write the pre-compaction count into s.ctx. */
 let ctxEpoch = 0
-/** True after a main-session session.compact until a main-agent turn.complete reports fresh usage: subagent turns and ticks must not restore the stale pre-compaction count. */
-let ctxUnknownSinceCompact = false
 /** Bumped by resetSession and by every disarm: a stall message prepared under an older value must not be sent. */
 let epoch_ = 0
 /** Stall messages this plugin has submitted, mapped to the epoch they were prepared in. The prompt.submit hook drops one whose epoch is no longer current. */
@@ -353,7 +354,6 @@ function resetSession() {
   stopStall()
   generation++
   ctxEpoch++
-  ctxUnknownSinceCompact = false
   epoch_++
   stallMessages.clear()
   pinging = false
@@ -368,12 +368,28 @@ function resetSession() {
   uiCleared = false
 }
 
+/** Restores ctxUnknownSinceCompact from this session's persisted state file so a plugin reload between compact and the next main answer cannot restore pre-compaction usage. */
+async function restoreCompactFlag($: EngineInterface) {
+  if (!s.sid) return
+  const gen = generation
+  const cEpoch = ctxEpoch
+  try {
+    const home = await $.env.get('HOME')
+    if (!home || !s.sid || gen !== generation || cEpoch !== ctxEpoch || s.ctx > 0) return
+    const raw = await $.fs.read(`${home}/.claude/bun-warmer/${safeName(s.sid)}.json`)
+    if (gen !== generation || cEpoch !== ctxEpoch || s.ctx > 0) return
+    const j = JSON.parse(String(raw)) as Record<string, unknown> | null
+    if (j && j.sessionId === s.sid && j.ctxUnknownSinceCompact === true) s.ctxUnknownSinceCompact = true
+  } catch { /* no prior state file or unreadable: default false */ }
+}
+
 /** /clear fires session.end but no session.start; every event handler calls this so the id is always the live one. */
 async function ensureSession($: EngineInterface) {
   const id = await $.session.id()
   if (s.sid === id) return
   if (s.sid) resetSession()
   s.sid = id
+  await restoreCompactFlag($)
   // A new conversation (after /clear or a resume) is judged afresh.
   await updateCacheTtl($)
 }
@@ -1112,7 +1128,7 @@ export function planUsageNote(limits: Array<{ kind: string; percentUsed: number 
   return null
 }
 
-async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean, fromMainTurn = false) {
+async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean, fromMainAnswer = false) {
   const gen = generation
   const epoch = ctxEpoch
   const valid = () => (stillCurrent ? stillCurrent() : gen === generation) && epoch === ctxEpoch
@@ -1126,8 +1142,8 @@ async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean, from
   } catch { /* usage is advisory; no reading means no proof of the plan hour */ }
   if (!valid()) return
   if (live > 0) {
-    if (fromMainTurn) ctxUnknownSinceCompact = false
-    if (!ctxUnknownSinceCompact) s.ctx = live
+    if (fromMainAnswer) s.ctxUnknownSinceCompact = false
+    if (!s.ctxUnknownSinceCompact) s.ctx = live
   }
   s.planNote = s.cacheTtlWhy === SUBSCRIPTION_DEFAULT ? planUsageNote(limits) : null
 }
@@ -1214,6 +1230,7 @@ export const register: Register = (on, options) => {
     if (rawStart !== undefined && hourSetting(rawStart, -1) === -1) warnings.push('BUN_WARMER_ACTIVE_START ignored: not a whole hour from 0 to 23, so the default applies')
     if (rawEnd !== undefined && hourSetting(rawEnd, -1) === -1) warnings.push('BUN_WARMER_ACTIVE_END ignored: not a whole hour from 0 to 23, so the default applies')
     s.guard = options.guard === 'refuse' ? 'refuse' : 'warn'
+    await restoreCompactFlag($)
     await updateCacheTtl($)
     await $.command.register({ name: 'bunwarm', description: 'Bun Warmer: status, on, or off for the cache-warming pings', argumentHint: '[status | on | off]', immediate: true })
     await refreshCtx($)
@@ -1240,7 +1257,7 @@ export const register: Register = (on, options) => {
       // The API's token count is absent until the next response; never act on the pre-compaction number.
       await ensureSession($)
       ctxEpoch++
-      ctxUnknownSinceCompact = true
+      s.ctxUnknownSinceCompact = true
       s.ctx = 0
       s.ackedAt = 0
       await persist($)
@@ -1318,7 +1335,8 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     if (gen !== generation) return r
     touchAgent(e.agentId, now)
-    if (cEpoch === ctxEpoch) await refreshCtx($, () => gen === generation && cEpoch === ctxEpoch, !e.agentId)
+    const mainAnswer = !e.agentId && !e.isAborted && e.reason === 'answer'
+    if (cEpoch === ctxEpoch) await refreshCtx($, () => gen === generation && cEpoch === ctxEpoch, mainAnswer)
     if (gen !== generation) return r
     await activity($, false, e.agentId)
     return r

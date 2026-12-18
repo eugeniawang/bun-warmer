@@ -10,10 +10,20 @@ function world(on: On, env: Record<string, string> = {}) {
   const status: Array<string | undefined> = []
   const uiCalls: Array<string | undefined> = []
   const bySid = new Map<string, Record<string, unknown>>()
+  const files = new Map<string, string>()
   let sid = 'S1'
   on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/t' : env[e.name] }))
   let last: Record<string, unknown> = {}
-  on('fs.write', ($, e) => { try { const j = JSON.parse(e.text); if (j.statusText && e.path.endsWith('.tmp')) { status.push(j.statusText); last = j; if (typeof j.sessionId === 'string') bySid.set(j.sessionId, j) } } catch { /* not the state file */ } return { value: undefined } })
+  on('fs.write', ($, e) => {
+    if (e.path.endsWith('.tmp')) files.set(e.path.replace(/\/\.([^/]+)\.tmp$/, '/$1'), e.text)
+    try { const j = JSON.parse(e.text); if (j.statusText && e.path.endsWith('.tmp')) { status.push(j.statusText); last = j; if (typeof j.sessionId === 'string') bySid.set(j.sessionId, j) } } catch { /* not the state file */ }
+    return { value: undefined }
+  })
+  on('fs.read', ($, e) => {
+    const f = files.get(e.path)
+    if (f === undefined) throw new Error('ENOENT')
+    return { value: f as never }
+  })
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: sid }))
@@ -573,6 +583,58 @@ describe('status line: state, time left, next ping', () => {
     const submitted = await $.prompt.submit({ text: 'after compact', wait: false, origin: composer })
     expect(submitted.drop).toBeUndefined()
     // Once a main-agent turn completes with fresh usage, context is known again and pings resume
+    tokens = 80000
+    await $.turn.complete(answer())
+    expect(w.state().contextTokens).toBe(80000)
+    await clock.advance(51 * MIN)
+    expect(w.forks()).toBe(1)
+  })
+
+  test('aborted or errored main turn.complete after session.compact does not restore pre-compaction context', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    let tokens = 200000
+    w.onUsage(() => Promise.resolve({ tokens, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] }))
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00: 200k tokens
+    expect(w.state().contextTokens).toBe(200000)
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'long history', toolUses: [] }] })
+    expect(w.state().contextTokens).toBeNull()
+    // Aborted main turn before any real answer: usage still reports stale 200k
+    await $.turn.complete({ ...answer(), isAborted: true })
+    expect(w.state().contextTokens).toBeNull()
+    // Errored main turn (reason !== 'answer'): usage still reports stale 200k
+    await $.turn.complete({ ...answer(), reason: 'error' as never })
+    expect(w.state().contextTokens).toBeNull()
+    await clock.advance(51 * MIN)
+    expect(w.forks()).toBe(0)
+    // A normal main-agent answer restores context tracking
+    tokens = 80000
+    await $.turn.complete(answer())
+    expect(w.state().contextTokens).toBe(80000)
+    await clock.advance(51 * MIN)
+    expect(w.forks()).toBe(1)
+  })
+
+  test('plugin reload (session.start) between session.compact and next main answer does not restore pre-compaction context', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    let tokens = 200000
+    w.onUsage(() => Promise.resolve({ tokens, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] }))
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00: 200k tokens
+    expect(w.state().contextTokens).toBe(200000)
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'long history', toolUses: [] }] })
+    expect(w.state().contextTokens).toBeNull()
+    // Plugin reloads in the same session while session.usage() still returns stale 200k
+    await $.session.start(start)
+    expect(w.state().contextTokens).toBeNull()
+    // Activity (e.g. a subagent turn) and a tick must still not ping with stale 200k
+    await $.turn.complete({ ...answer(), agentId: 'sub-1' })
+    expect(w.state().contextTokens).toBeNull()
+    await clock.advance(51 * MIN)
+    expect(w.forks()).toBe(0)
+    // Next normal main-agent answer clears the persisted flag and resumes pings
     tokens = 80000
     await $.turn.complete(answer())
     expect(w.state().contextTokens).toBe(80000)
