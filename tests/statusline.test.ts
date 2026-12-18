@@ -549,6 +549,36 @@ describe('status line: state, time left, next ping', () => {
     expect(w.forks()).toBe(0)
     expect(w.state().statusText).toMatch(/context size unknown, not pinging/)
   })
+
+  test('subagent turn.complete after session.compact does not restore pre-compaction context, ping, or trigger cold guard', { options: { guard: 'refuse' } }, async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    let tokens = 200000
+    w.onUsage(() => Promise.resolve({ tokens, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] }))
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00: main turn sets 200k tokens
+    expect(w.state().contextTokens).toBe(200000)
+    // /compact while idle; session.usage() still reports stale pre-compaction 200k until next main response
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'long history', toolUses: [] }] })
+    expect(w.state().contextTokens).toBeNull()
+    // A subagent turn completes before any main-agent response
+    await $.turn.complete({ ...answer(), agentId: 'sub-1' })
+    expect(w.state().contextTokens).toBeNull()
+    expect(w.state().statusText).toMatch(/context size unknown, not pinging/)
+    // Next tick must not ping using the stale pre-compaction count
+    await clock.advance(51 * MIN)
+    expect(w.forks()).toBe(0)
+    // After the cache goes cold, prompt.submit cold guard must not drop/report the stale 200k
+    await clock.advance(70 * MIN)
+    const submitted = await $.prompt.submit({ text: 'after compact', wait: false, origin: composer })
+    expect(submitted.drop).toBeUndefined()
+    // Once a main-agent turn completes with fresh usage, context is known again and pings resume
+    tokens = 80000
+    await $.turn.complete(answer())
+    expect(w.state().contextTokens).toBe(80000)
+    await clock.advance(51 * MIN)
+    expect(w.forks()).toBe(1)
+  })
 })
 
 describe('routine activity never touches the UI', () => {

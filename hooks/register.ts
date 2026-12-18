@@ -330,6 +330,8 @@ let generation = 0
 let tickSeq = 0
 /** Bumped by resetSession and session.compact: any context-size read started before compaction must not write the pre-compaction count into s.ctx. */
 let ctxEpoch = 0
+/** True after a main-session session.compact until a main-agent turn.complete reports fresh usage: subagent turns and ticks must not restore the stale pre-compaction count. */
+let ctxUnknownSinceCompact = false
 /** Bumped by resetSession and by every disarm: a stall message prepared under an older value must not be sent. */
 let epoch_ = 0
 /** Stall messages this plugin has submitted, mapped to the epoch they were prepared in. The prompt.submit hook drops one whose epoch is no longer current. */
@@ -351,6 +353,7 @@ function resetSession() {
   stopStall()
   generation++
   ctxEpoch++
+  ctxUnknownSinceCompact = false
   epoch_++
   stallMessages.clear()
   pinging = false
@@ -1109,7 +1112,7 @@ export function planUsageNote(limits: Array<{ kind: string; percentUsed: number 
   return null
 }
 
-async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean) {
+async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean, fromMainTurn = false) {
   const gen = generation
   const epoch = ctxEpoch
   const valid = () => (stillCurrent ? stillCurrent() : gen === generation) && epoch === ctxEpoch
@@ -1122,7 +1125,10 @@ async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean) {
     limits = Array.isArray(u.rateLimits) ? u.rateLimits : []
   } catch { /* usage is advisory; no reading means no proof of the plan hour */ }
   if (!valid()) return
-  if (live > 0) s.ctx = live
+  if (live > 0) {
+    if (fromMainTurn) ctxUnknownSinceCompact = false
+    if (!ctxUnknownSinceCompact) s.ctx = live
+  }
   s.planNote = s.cacheTtlWhy === SUBSCRIPTION_DEFAULT ? planUsageNote(limits) : null
 }
 
@@ -1234,6 +1240,7 @@ export const register: Register = (on, options) => {
       // The API's token count is absent until the next response; never act on the pre-compaction number.
       await ensureSession($)
       ctxEpoch++
+      ctxUnknownSinceCompact = true
       s.ctx = 0
       s.ackedAt = 0
       await persist($)
@@ -1311,7 +1318,7 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     if (gen !== generation) return r
     touchAgent(e.agentId, now)
-    if (cEpoch === ctxEpoch) await refreshCtx($, () => gen === generation && cEpoch === ctxEpoch)
+    if (cEpoch === ctxEpoch) await refreshCtx($, () => gen === generation && cEpoch === ctxEpoch, !e.agentId)
     if (gen !== generation) return r
     await activity($, false, e.agentId)
     return r
