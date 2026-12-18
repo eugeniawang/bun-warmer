@@ -544,7 +544,7 @@ function schedule($: EngineInterface, now: number) {
   // A cold cache is not pinged: that would pay the full rewrite. A ping that would land at or after coldAt (a failed ping's
   // retry, or one pushed back by quiet hours) is not scheduled; the timer wakes at coldAt so the status line turns cold, then only expiry is watched until activity returns.
   // A ping skipped for quiet hours leaves notBefore: the next one waits for active hours or the normal interval, whichever is later.
-  const pingAt = nextPingAt(s) || (now < coldAt ? coldAt : s.expiresAt)
+  const pingAt = !warmAt || now >= coldAt ? s.expiresAt : (nextPingAt(s) || coldAt)
   const due = Math.min(pingAt, s.expiresAt)
   timer = $.clock.after(Math.max(1000, due - now), () => { tick($).catch(err => safeLog($, `tick failed (${errText(err)})`)) })
 }
@@ -969,6 +969,8 @@ async function ping($: EngineInterface, now: number) {
   if (pinging) return
   pinging = true
   const gen = generation
+  status($, now)
+  void persist($)
   let result: PingResult
   try {
     let reply
@@ -1002,6 +1004,9 @@ async function ping($: EngineInterface, now: number) {
   }
   // The session was cleared or resumed while the fork was out: its answer belongs to nobody now.
   if (gen !== generation) return
+  // Re-read the clock for schedule and status: a slow fork may return minutes later. Send time (`now`) still dates lastPing/lastWarmPingAt because the API refreshes the cache when the request goes out.
+  const answeredAt = await $.clock.now()
+  if (gen !== generation) return
   s.lastPing = result
   if (!result.ok && result.read !== null && s.cacheTtlWhy === SUBSCRIPTION_DEFAULT) {
     // The cache did not last the interval: this session is not getting the hour (on usage credits, a plan without it, or a prefix change). Stop paying for pings.
@@ -1012,8 +1017,8 @@ async function ping($: EngineInterface, now: number) {
   if (result.ok) s.lastWarmPingAt = now
   s.notBefore = 0
   if (!result.ok) s.refusals++
-  schedule($, now)
-  status($, now)
+  schedule($, answeredAt)
+  status($, answeredAt)
   await persist($)
 }
 

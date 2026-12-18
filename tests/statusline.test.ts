@@ -25,12 +25,14 @@ function world(on: On, env: Record<string, string> = {}) {
   on('turn.complete', ($, e) => ({ text: e.answer }))
   on('prompt.submit', ($, e) => ({ text: e.text }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
-  let forkHook: (() => Promise<void>) | null = null
+  let forkCalls = 0
+  let forkHook: ((n: number) => Promise<void>) | null = null
   on('model.fork', async () => {
-    if (forkHook) await forkHook()
+    const n = ++forkCalls
+    if (forkHook) await forkHook(n)
     return { value: { isAnswered: true, text: 'warm', usage: { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 200000, cache_creation_input_tokens: 10 } } as never }
   })
-  return { status, uiCalls, state: () => last, onFork: (f: () => Promise<void>) => { forkHook = f } }
+  return { status, uiCalls, forks: () => forkCalls, state: () => last, onFork: (f: (n: number) => Promise<void>) => { forkHook = f } }
 }
 
 const start = { surface: null, isInteractive: false, cwd: '/work' } as const
@@ -158,6 +160,66 @@ describe('status line: state, time left, next ping', () => {
     expect(w.status.at(-1)).toMatch(/ · ping in \d+m$/)
     expect(w.state().nextPingAt).not.toBeNull()
     expect((w.state().lastPing as { ok: boolean }).ok).toBe(true)
+  })
+
+  test('a hung ping writes ping sent, waiting for its answer even with no other event', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10) })
+    const w = world(on)
+    let release!: () => void
+    w.onFork(() => new Promise<void>(res => { release = res }))
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00
+    await clock.advance(51 * MIN) // 10:51: 10:50 ping started and is hanging, with no other event
+    expect(w.forks()).toBe(1)
+    expect(w.status.at(-1)).toMatch(/ · ping sent, waiting for its answer$/)
+    expect(w.state().nextPingAt).toBeNull()
+    release()
+    await clock.advance(1000)
+  })
+
+  test('a slow ping answered before cold uses answer time for the status and schedule and sends the next ping before cold', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10) })
+    const w = world(on)
+    let release!: () => void
+    w.onFork(n => n === 1 ? new Promise<void>(res => { release = res }) : Promise.resolve())
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00, window ends 13:00
+    await clock.advance(51 * MIN) // 10:51: 10:50 ping is in flight
+    await clock.advance(54 * MIN) // 11:45: still warm (cold at 11:50), nextPingAt 11:40 is already past
+    release()
+    await clock.advance(500)
+    expect(w.status.at(-1)).not.toMatch(/ · ping in 50m$/)
+    expect(w.status.at(-1)).toMatch(/ · ping in 0m$/)
+    expect((w.state().lastPing as { atEpoch: number }).atEpoch).toBe(Math.floor(at(2026, 10, 14, 10, 50) / 1000))
+    await clock.advance(2000) // 11:45:02.5: 1s timer fired and sent the second ping before 11:50
+    expect(w.forks()).toBe(2)
+    const last = w.state().lastPing as { atEpoch: number; ok: boolean }
+    expect(last.ok).toBe(true)
+    expect(last.atEpoch).toBeGreaterThanOrEqual(Math.floor(at(2026, 10, 14, 11, 45) / 1000))
+    expect(last.atEpoch).toBeLessThan(Math.floor(at(2026, 10, 14, 11, 50) / 1000))
+  })
+
+  test('a slow ping answered after cold shows cold, sends no more pings, and does not spin every second', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10) })
+    const w = world(on)
+    let release!: () => void
+    w.onFork(n => n === 1 ? new Promise<void>(res => { release = res }) : Promise.resolve())
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00, window ends 13:00
+    await clock.advance(51 * MIN) // 10:51: 10:50 ping is in flight
+    await clock.advance(64 * MIN) // 11:55: cache went cold at 11:50
+    release()
+    await clock.advance(500)
+    const statusAtRelease = w.status.at(-1)
+    const writesAfterRelease = w.status.length
+    await clock.advance(55 * MIN) // 12:50, still before 13:00 expiry
+    expect(w.status.length - writesAfterRelease).toBeLessThan(10)
+    expect(statusAtRelease).toMatch(/^bun-warmer · cold · .* · cache cold, waiting for activity$/)
+    expect(w.status.at(-1)).toMatch(/^bun-warmer · cold · .* · cache cold, waiting for activity$/)
+    expect(w.state().nextPingAt).toBeNull()
+    expect(w.forks()).toBe(1)
+    await clock.advance(11 * MIN) // 13:01, past expiry
+    expect(w.forks()).toBe(1)
   })
 })
 
