@@ -99,6 +99,42 @@ describe('status line: state, time left, next ping', () => {
     await $.turn.complete(answer()) // 23:30: warm until 00:30, quiet until 06:00, window until 11:30
     expect(w.status.at(-1)).toMatch(/^bun-warmer · warm · 12h00m left · quiet hours, no ping before the cache goes cold$/)
   })
+
+  test('a short interval whose ping falls in quiet hours is pushed to the end of them and promised truthfully', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 15, 5, 30) })
+    const w = world(on, { BUN_WARMER_INTERVAL_MIN: '10', BUN_WARMER_WINDOW_HOURS: '3' })
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 05:30: 05:40 is quiet, pushed to 06:00 (< 06:30 coldAt, < 08:30 expiresAt)
+    expect(w.status.at(-1)).toBe('bun-warmer · warm · 3h00m left · ping in 30m')
+    expect(w.state().nextPingAt).not.toBeNull()
+    await clock.advance(11 * MIN) // 05:41: the 05:40 tick skipped for quiet hours and wrote the 05:40 status
+    expect(w.status.at(-1)).toBe('bun-warmer · warm · 2h50m left · ping in 20m')
+    expect(w.state().lastPing).toBeNull()
+    await clock.advance(20 * MIN) // 06:01: the 06:00 ping went out
+    expect((w.state().lastPing as { ok: boolean }).ok).toBe(true)
+  })
+
+  test('a ping due exactly when the window ends is not promised', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10) })
+    const w = world(on, { BUN_WARMER_WINDOW_MIN: '50' })
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00: ping due 10:50 === expiresAt 10:50
+    expect(w.status.at(-1)).toMatch(/no ping before the window ends$/)
+    expect(w.state().nextPingAt).toBeNull()
+    await clock.advance(51 * MIN)
+    expect(w.state().lastPing).toBeNull()
+  })
+
+  test('a quiet-hours push that lands exactly on the window end is not promised', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 15, 5, 30) })
+    const w = world(on, { BUN_WARMER_INTERVAL_MIN: '10', BUN_WARMER_WINDOW_MIN: '30' })
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 05:30: 05:40 is quiet, pushed to 06:00 === expiresAt 06:00
+    expect(w.status.at(-1)).toMatch(/no ping before the window ends$/)
+    expect(w.state().nextPingAt).toBeNull()
+    await clock.advance(31 * MIN)
+    expect(w.state().lastPing).toBeNull()
+  })
 })
 
 describe('routine activity never touches the UI', () => {

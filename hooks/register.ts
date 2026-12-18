@@ -266,8 +266,13 @@ export function nextActiveMoment(ms: number, start: number, end: number): number
   return t
 }
 
-function isQuiet(ms: number): boolean {
-  return s.quietEnabled && !inActiveHours(ms, s.activeStart, s.activeEnd)
+function isQuiet(ms: number, st: State = s): boolean {
+  return st.quietEnabled && !inActiveHours(ms, st.activeStart, st.activeEnd)
+}
+
+/** Earliest moment a ping skipped for quiet hours may next be tried: when active hours return, and at least one interval later. */
+function quietDeferral(at: number, st: State = s): number {
+  return Math.max(nextActiveMoment(at, st.activeStart, st.activeEnd), at + st.intervalMs)
 }
 
 function hhmm(ms: number): string {
@@ -449,6 +454,24 @@ function nextPingAt(st: State): number {
   return at < warmAt + COLD_AFTER_MS ? at : 0
 }
 
+/**
+ * The moment tick() will actually send the next ping, or 0 with the reason it will not.
+ * Follows tick()'s own quiet-hours push without mutating state, so the status line and the scheduler cannot disagree.
+ */
+function nextSendAt(st: State): { at: number; why: 'send' | 'cold' | 'quiet' | 'window' } {
+  let cur = st
+  let deferred = false
+  for (let i = 0; i < 4; i++) {
+    const due = nextPingAt(cur)
+    if (!due) return { at: 0, why: deferred ? 'quiet' : 'cold' }
+    if (due >= cur.expiresAt) return { at: 0, why: 'window' }
+    if (!isQuiet(due, cur)) return { at: due, why: 'send' }
+    deferred = true
+    cur = { ...cur, notBefore: quietDeferral(due, cur) }
+  }
+  return { at: 0, why: 'quiet' }
+}
+
 /** What the status line would say right now, for the state file. */
 function describe(now: number): { text: string; state: string; pingAt: number } {
   const dur = durabilityNote ? ` · ${durabilityNote}` : ''
@@ -465,24 +488,23 @@ function describe(now: number): { text: string; state: string; pingAt: number } 
     const text = `bun-warmer off: ${ttlNote(s)}${fail}${stall}${dur}`
     return { text, state: 'off', pingAt: 0 }
   }
-  // Warm or cold is the cache's state (lastWarmAt); "ping in" is nextPingAt, the same answer the scheduler acts on.
+  // Warm or cold is the cache's state (lastWarmAt); "ping in" comes from nextSendAt, the same schedule tick() acts on.
   const base = Math.max(s.lastActivityAt, s.lastPingAt)
   const warmAt = lastWarmAt(s)
   const cold = !warmAt || now - warmAt >= COLD_AFTER_MS
   const state = !warmAt ? 'idle' : cold ? 'cold' : 'warm'
-  // Never promise a ping that will not go out. nextPingAt is already before the cache goes cold; tick() then sends it only if it
-  // comes before expiry (the scheduler wakes at expiry first) and outside quiet hours (a skipped ping lets the cache go cold).
-  const due = nextPingAt(s)
+  // Never promise a ping that will not go out. nextSendAt walks tick()'s quiet-hours push and checks the window end and cold time.
+  const send = nextSendAt(s)
   const next = !base ? 'waiting for the first turn'
     : cold ? 'cache cold, waiting for activity'
     : pendingPlan ? `${s.planNote}, not pinging yet`
     : s.ctx < s.minTokens ? (s.ctx ? `context under ${s.minTokens.toLocaleString('en-US')} tokens, not pinging` : 'context size unknown, not pinging')
-    : !due ? `${isQuiet(now) ? 'quiet hours, ' : ''}no ping before the cache goes cold in ${fmtDur(warmAt + COLD_AFTER_MS - now)}`
-    : due >= s.expiresAt ? 'no ping before the window ends'
-    : isQuiet(due) ? 'quiet hours, no ping before the cache goes cold'
-    : `ping in ${fmtDur(due - now)}`
+    : send.why === 'cold' ? `${isQuiet(now) ? 'quiet hours, ' : ''}no ping before the cache goes cold in ${fmtDur(warmAt + COLD_AFTER_MS - now)}`
+    : send.why === 'window' ? 'no ping before the window ends'
+    : send.why === 'quiet' ? 'quiet hours, no ping before the cache goes cold'
+    : `ping in ${fmtDur(send.at - now)}`
   // nextPingAt in the state file is set only when the line says "ping in": the one case where tick() sends at that moment.
-  const pingAt = next.startsWith('ping in') ? due : 0
+  const pingAt = next.startsWith('ping in') ? send.at : 0
   return { text: `bun-warmer · ${state} · ${fmtDur(s.expiresAt - now)} left · ${next}${fail}${stall}${dur}`, state, pingAt }
 }
 
@@ -930,7 +952,7 @@ async function tick($: EngineInterface) {
     // Due during quiet hours: skipped, not failed. Not a refusal, lastPing untouched; the cache may go cold on purpose.
     s.skippedQuiet++
     s.lastSkippedAt = now
-    s.notBefore = Math.max(nextActiveMoment(now, s.activeStart, s.activeEnd), now + s.intervalMs)
+    s.notBefore = quietDeferral(now)
     schedule($, now)
     status($, now)
     await persist($)
