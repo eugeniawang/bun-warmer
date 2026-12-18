@@ -36,6 +36,7 @@ function world(on: On, env: Record<string, string> = {}) {
   on('turn.step', async function* ($, e) { return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never })
   on('prompt.submit', ($, e) => ({ text: e.text }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] as never }))
   let forkCalls = 0
   let forkHook: ((n: number) => Promise<void>) | null = null
   on('model.fork', async () => {
@@ -466,6 +467,87 @@ describe('status line: state, time left, next ping', () => {
     release() // S1's hasActiveAgents resolves false
     await clock.advance(500)
     expect(w.state('S2').armed).toBe(true)
+  })
+
+  test('tick paused in refreshCtx does not write pre-compaction context or ping after session.compact', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00: 200k tokens
+    let release!: () => void
+    let held = false
+    w.onUsage(() => {
+      if (held) return Promise.resolve({ tokens: 80000, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] })
+      held = true
+      return new Promise(res => {
+        release = () => res({ tokens: 200000, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] })
+      })
+    })
+    await clock.advance(51 * MIN) // 10:51: tick suspended inside refreshCtx() at session.usage()
+    expect(held).toBe(true)
+    expect(w.forks()).toBe(0)
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'long history', toolUses: [] }] })
+    expect(w.state().contextTokens).toBeNull()
+    release() // pre-compaction usage (200k tokens) resolves now
+    await clock.advance(500)
+    expect(w.state().contextTokens).toBeNull()
+    expect(w.forks()).toBe(0)
+    expect(w.state().statusText).toMatch(/context size unknown, not pinging/)
+    // A subsequent turn sets the new post-compaction context size and pings resume normally.
+    await $.turn.complete(answer())
+    expect(w.state().contextTokens).toBe(80000)
+    await clock.advance(51 * MIN)
+    expect(w.forks()).toBe(1)
+  })
+
+  test('turn.complete paused in refreshCtx does not write pre-compaction context after session.compact', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    await $.session.start(start)
+    let release!: () => void
+    let held = false
+    w.onUsage(() => {
+      if (held) return Promise.resolve({ tokens: 0, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] })
+      held = true
+      return new Promise(res => {
+        release = () => res({ tokens: 200000, rateLimits: [{ kind: 'five_hour', percentUsed: 10 }] })
+      })
+    })
+    const pendingTurn = $.turn.complete(answer())
+    await clock.advance(10) // allow turn.complete to reach session.usage()
+    expect(held).toBe(true)
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'long history', toolUses: [] }] })
+    expect(w.state().contextTokens).toBeNull()
+    release() // pre-compaction usage resolves after compact
+    await pendingTurn
+    expect(w.state().contextTokens).toBeNull()
+    expect(w.state().statusText).toMatch(/context size unknown, not pinging/)
+  })
+
+  test('tick paused in updateCacheTtl does not read stale pre-compaction usage after session.compact', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10, 0) })
+    const w = world(on)
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00: 200k tokens
+    let release!: () => void
+    let held = false
+    w.onAuth(() => {
+      if (held) return Promise.resolve({ handle: 'h', kind: 'bearer' })
+      held = true
+      return new Promise(res => {
+        release = () => res({ handle: 'h', kind: 'bearer' })
+      })
+    })
+    // session.usage() still returns the stale pre-compaction 200k tokens until the next response
+    await clock.advance(51 * MIN) // 10:51: tick suspended inside updateCacheTtl()
+    expect(held).toBe(true)
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'long history', toolUses: [] }] })
+    expect(w.state().contextTokens).toBeNull()
+    release()
+    await clock.advance(500)
+    expect(w.state().contextTokens).toBeNull()
+    expect(w.forks()).toBe(0)
+    expect(w.state().statusText).toMatch(/context size unknown, not pinging/)
   })
 })
 

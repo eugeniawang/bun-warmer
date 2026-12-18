@@ -328,6 +328,8 @@ let lastStallCheckAt = 0
 let generation = 0
 /** Bumped when a tick begins or is superseded by cancel()/schedule(), so an older suspended tick yields without mutating state or pinging. */
 let tickSeq = 0
+/** Bumped by resetSession and session.compact: any context-size read started before compaction must not write the pre-compaction count into s.ctx. */
+let ctxEpoch = 0
 /** Bumped by resetSession and by every disarm: a stall message prepared under an older value must not be sent. */
 let epoch_ = 0
 /** Stall messages this plugin has submitted, mapped to the epoch they were prepared in. The prompt.submit hook drops one whose epoch is no longer current. */
@@ -348,6 +350,7 @@ function resetSession() {
   cancel()
   stopStall()
   generation++
+  ctxEpoch++
   epoch_++
   stallMessages.clear()
   pinging = false
@@ -932,6 +935,7 @@ async function tick($: EngineInterface) {
   if (!s.armed) return
   const gen = generation
   const myTick = ++tickSeq
+  const myCtxEpoch = ctxEpoch
   const liveTick = () => gen === generation && s.armed && myTick === tickSeq
   let now = await $.clock.now()
   if (!liveTick()) return
@@ -974,8 +978,10 @@ async function tick($: EngineInterface) {
   // Claude Code decides the TTL per request, so a changed setting, variable or login counts from the next ping on.
   await updateCacheTtl($, liveTick)
   if (!liveTick()) return
-  await refreshCtx($, liveTick)
-  if (!liveTick()) return
+  if (myCtxEpoch === ctxEpoch) {
+    await refreshCtx($, () => liveTick() && myCtxEpoch === ctxEpoch)
+    if (!liveTick()) return
+  }
   now = await $.clock.now()
   if (!liveTick()) return
   if (pinging || now >= s.expiresAt || !readyToPing(now)) {
@@ -1105,7 +1111,8 @@ export function planUsageNote(limits: Array<{ kind: string; percentUsed: number 
 
 async function refreshCtx($: EngineInterface, stillCurrent?: () => boolean) {
   const gen = generation
-  const valid = stillCurrent ?? (() => gen === generation)
+  const epoch = ctxEpoch
+  const valid = () => (stillCurrent ? stillCurrent() : gen === generation) && epoch === ctxEpoch
   if (!valid()) return
   let live = 0
   let limits: Array<{ kind: string; percentUsed: number }> | null = null
@@ -1226,6 +1233,7 @@ export const register: Register = (on, options) => {
     if (!e.agentId && r.skip === undefined) {
       // The API's token count is absent until the next response; never act on the pre-compaction number.
       await ensureSession($)
+      ctxEpoch++
       s.ctx = 0
       s.ackedAt = 0
       await persist($)
@@ -1299,10 +1307,11 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     await ensureSession($)
     const gen = generation
+    const cEpoch = ctxEpoch
     const now = await $.clock.now()
     if (gen !== generation) return r
     touchAgent(e.agentId, now)
-    await refreshCtx($)
+    if (cEpoch === ctxEpoch) await refreshCtx($, () => gen === generation && cEpoch === ctxEpoch)
     if (gen !== generation) return r
     await activity($, false, e.agentId)
     return r
