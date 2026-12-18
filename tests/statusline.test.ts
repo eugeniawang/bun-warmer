@@ -10,7 +10,8 @@ function world(on: On, env: Record<string, string> = {}) {
   const status: Array<string | undefined> = []
   const uiCalls: Array<string | undefined> = []
   on('env.get', ($, e) => ({ value: e.name === 'HOME' ? '/home/t' : env[e.name] }))
-  on('fs.write', ($, e) => { try { const t = JSON.parse(e.text).statusText; if (t && e.path.endsWith('.tmp')) status.push(t) } catch { /* not the state file */ } return { value: undefined } })
+  let last: Record<string, unknown> = {}
+  on('fs.write', ($, e) => { try { const j = JSON.parse(e.text); if (j.statusText && e.path.endsWith('.tmp')) { status.push(j.statusText); last = j } } catch { /* not the state file */ } return { value: undefined } })
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'S1' }))
@@ -24,7 +25,7 @@ function world(on: On, env: Record<string, string> = {}) {
   on('turn.complete', ($, e) => ({ text: e.answer }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('model.fork', async () => ({ value: { isAnswered: true, text: 'warm', usage: { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 200000, cache_creation_input_tokens: 10 } } as never }))
-  return { status, uiCalls }
+  return { status, uiCalls, state: () => last }
 }
 
 const start = { surface: null, isInteractive: false, cwd: '/work' } as const
@@ -66,14 +67,37 @@ describe('status line: state, time left, next ping', () => {
     expect(w.status.at(-1)).toMatch(/^bun-warmer · cold · /)
   })
 
-  test('quiet hours: still a one-line status with state and time left', async ($, on) => {
+  test('quiet hours: a ping due in them is never promised, and the line stays one line', async ($, on) => {
     const clock = mock.clock(on, { now: at(2026, 10, 14, 22, 30) })
     const w = world(on, { BUN_WARMER_WINDOW_HOURS: '3' })
     await $.session.start(start)
-    await $.turn.complete(answer())
-    await clock.advance(51 * MIN) // 23:21: the 23:20 ping was due in quiet hours and skipped
-    expect(w.status.at(-1)).toMatch(/^bun-warmer · warm · 2h10m left · quiet hours, pings resume 06:00$/)
+    await $.turn.complete(answer()) // 22:30: the ping would be due 23:20, inside quiet hours
+    expect(w.status.at(-1)).toBe('bun-warmer · warm · 3h00m left · quiet hours, no ping before the cache goes cold')
+    expect(w.state().nextPingAt).toBeNull()
+    await clock.advance(51 * MIN) // 23:21: the 23:20 ping was skipped; the cache goes cold at 23:30
+    expect(w.status.at(-1)).toBe('bun-warmer · warm · 2h10m left · quiet hours, no ping before the cache goes cold in 10m')
     expect(w.status.at(-1)).not.toContain('\n')
+    expect(w.state().nextPingAt).toBeNull()
+    expect(w.state().lastPing).toBeNull()
+  })
+
+  test('activity during quiet hours with the ping due after them: the countdown is real and the ping goes out', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 15, 5, 20) })
+    const w = world(on, { BUN_WARMER_WINDOW_HOURS: '3' })
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 05:20, quiet until 06:00; the ping is due 06:10, warm until 06:20
+    expect(w.status.at(-1)).toBe('bun-warmer · warm · 3h00m left · ping in 50m')
+    expect(w.state().nextPingAt).not.toBeNull()
+    await clock.advance(51 * MIN)
+    expect((w.state().lastPing as { ok: boolean }).ok).toBe(true)
+  })
+
+  test('quiet hours that outlast the warm cache: no ping is promised', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 23, 30) })
+    const w = world(on, { BUN_WARMER_WINDOW_HOURS: '12', BUN_WARMER_MAX_HOURS: '24' })
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 23:30: warm until 00:30, quiet until 06:00, window until 11:30
+    expect(w.status.at(-1)).toMatch(/^bun-warmer · warm · 12h00m left · quiet hours, no ping before the cache goes cold$/)
   })
 })
 

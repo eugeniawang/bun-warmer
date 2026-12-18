@@ -470,14 +470,19 @@ function describe(now: number): { text: string; state: string; pingAt: number } 
   const warmAt = lastWarmAt(s)
   const cold = !warmAt || now - warmAt >= COLD_AFTER_MS
   const state = !warmAt ? 'idle' : cold ? 'cold' : 'warm'
-  const pingAt = nextPingAt(s)
+  // Never promise a ping that will not go out. nextPingAt is already before the cache goes cold; tick() then sends it only if it
+  // comes before expiry (the scheduler wakes at expiry first) and outside quiet hours (a skipped ping lets the cache go cold).
+  const due = nextPingAt(s)
   const next = !base ? 'waiting for the first turn'
-    : isQuiet(now) ? `quiet hours, pings resume ${hhmm(nextActiveMoment(now, s.activeStart, s.activeEnd))}`
     : cold ? 'cache cold, waiting for activity'
     : pendingPlan ? `${s.planNote}, not pinging yet`
     : s.ctx < s.minTokens ? (s.ctx ? `context under ${s.minTokens.toLocaleString('en-US')} tokens, not pinging` : 'context size unknown, not pinging')
-    : !pingAt ? `no ping before the cache goes cold in ${fmtDur(warmAt + COLD_AFTER_MS - now)}`
-    : `ping in ${fmtDur(pingAt - now)}`
+    : !due ? `${isQuiet(now) ? 'quiet hours, ' : ''}no ping before the cache goes cold in ${fmtDur(warmAt + COLD_AFTER_MS - now)}`
+    : due >= s.expiresAt ? 'no ping before the window ends'
+    : isQuiet(due) ? 'quiet hours, no ping before the cache goes cold'
+    : `ping in ${fmtDur(due - now)}`
+  // nextPingAt in the state file is set only when the line says "ping in": the one case where tick() sends at that moment.
+  const pingAt = next.startsWith('ping in') ? due : 0
   return { text: `bun-warmer · ${state} · ${fmtDur(s.expiresAt - now)} left · ${next}${fail}${stall}${dur}`, state, pingAt }
 }
 

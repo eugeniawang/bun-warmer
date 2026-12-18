@@ -199,6 +199,19 @@ describe('bun-warmer', () => {
     expect(w.state().lastPing.ok).toBe(true)
   })
 
+  test('the last ping before the window ends never promises one after it: no "ping in", and nextPingAt is 0', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [warm, warm, warm], { BUN_WARMER_WINDOW_HOURS: '3' })
+    await $.session.start(start)
+    await $.turn.complete(answer())
+    await clock.advance(151 * MIN) // pings at +50m, +100m, +150m; the next would be +200m, after the window ends at +180m
+    expect(w.forks.length).toBe(3)
+    expect(w.status.at(-1)).toMatch(/ · warm · 30m left · no ping before the window ends$/)
+    expect(w.state().nextPingAt).toBeNull()
+    await clock.advance(40 * MIN) // +191m: the window ended, no fourth ping
+    expect(w.forks.length).toBe(3)
+  })
+
   test('activity after a cold period re-arms pinging', async ($, on) => {
     const clock = mock.clock(on, { now: START })
     const w = world(on, [{ isAnswered: false, reason: 'api-error', status: 529 } as never, warm], { BUN_WARMER_WINDOW_HOURS: '3' })
