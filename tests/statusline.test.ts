@@ -23,14 +23,19 @@ function world(on: On, env: Record<string, string> = {}) {
   on('ui.status', ($, e) => { uiCalls.push(e.text); return { value: undefined } })
   on('ui.log', () => ({ value: undefined }))
   on('turn.complete', ($, e) => ({ text: e.answer }))
+  on('prompt.submit', ($, e) => ({ text: e.text }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
-  on('model.fork', async () => ({ value: { isAnswered: true, text: 'warm', usage: { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 200000, cache_creation_input_tokens: 10 } } as never }))
-  return { status, uiCalls, state: () => last }
+  let forkHook: (() => Promise<void>) | null = null
+  on('model.fork', async () => {
+    if (forkHook) await forkHook()
+    return { value: { isAnswered: true, text: 'warm', usage: { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 200000, cache_creation_input_tokens: 10 } } as never }
+  })
+  return { status, uiCalls, state: () => last, onFork: (f: () => Promise<void>) => { forkHook = f } }
 }
 
 const start = { surface: null, isInteractive: false, cwd: '/work' } as const
 const answer = () => ({ answer: 'ok', durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer' }) as TurnCompleteInput
-void ({} as PromptOrigin)
+const composer: PromptOrigin = { kind: 'composer' }
 
 describe('status line: state, time left, next ping', () => {
   test('before the first turn: idle, window left, no ping time', async ($, on) => {
@@ -134,6 +139,25 @@ describe('status line: state, time left, next ping', () => {
     expect(w.state().nextPingAt).toBeNull()
     await clock.advance(31 * MIN)
     expect(w.state().lastPing).toBeNull()
+  })
+
+  test('a turn arriving while a ping is in flight shows ping sent, waiting for its answer until the ping returns', async ($, on) => {
+    const clock = mock.clock(on, { now: at(2026, 10, 14, 10) })
+    const w = world(on)
+    let release!: () => void
+    w.onFork(() => new Promise<void>(res => { release = res }))
+    await $.session.start(start)
+    await $.turn.complete(answer()) // 10:00
+    await clock.advance(51 * MIN) // 10:51: the 10:50 ping started and is hanging
+    await clock.advance(1 * MIN) // 10:52: a turn arrives while the ping is in flight
+    await $.prompt.submit({ text: 'hi', wait: false, origin: composer })
+    expect(w.status.at(-1)).toMatch(/ · ping sent, waiting for its answer$/)
+    expect(w.state().nextPingAt).toBeNull()
+    release()
+    await clock.advance(1000)
+    expect(w.status.at(-1)).toMatch(/ · ping in \d+m$/)
+    expect(w.state().nextPingAt).not.toBeNull()
+    expect((w.state().lastPing as { ok: boolean }).ok).toBe(true)
   })
 })
 

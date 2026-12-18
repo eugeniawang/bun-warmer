@@ -494,17 +494,21 @@ function describe(now: number): { text: string; state: string; pingAt: number } 
   const cold = !warmAt || now - warmAt >= COLD_AFTER_MS
   const state = !warmAt ? 'idle' : cold ? 'cold' : 'warm'
   // Never promise a ping that will not go out. nextSendAt walks tick()'s quiet-hours push and checks the window end and cold time.
-  const send = nextSendAt(s)
-  const next = !base ? 'waiting for the first turn'
-    : cold ? 'cache cold, waiting for activity'
-    : pendingPlan ? `${s.planNote}, not pinging yet`
-    : s.ctx < s.minTokens ? (s.ctx ? `context under ${s.minTokens.toLocaleString('en-US')} tokens, not pinging` : 'context size unknown, not pinging')
-    : send.why === 'cold' ? `${isQuiet(now) ? 'quiet hours, ' : ''}no ping before the cache goes cold in ${fmtDur(warmAt + COLD_AFTER_MS - now)}`
-    : send.why === 'window' ? 'no ping before the window ends'
-    : send.why === 'quiet' ? 'quiet hours, no ping before the cache goes cold'
-    : `ping in ${fmtDur(send.at - now)}`
-  // nextPingAt in the state file is set only when the line says "ping in": the one case where tick() sends at that moment.
-  const pingAt = next.startsWith('ping in') ? send.at : 0
+  // nextPingAt in the state file is set only when the send branch produces the line: the one case where tick() sends at that moment.
+  let next: string
+  let pingAt = 0
+  if (!base) next = 'waiting for the first turn'
+  else if (cold) next = 'cache cold, waiting for activity'
+  else if (pendingPlan) next = `${s.planNote}, not pinging yet`
+  else if (s.ctx < s.minTokens) next = s.ctx ? `context under ${s.minTokens.toLocaleString('en-US')} tokens, not pinging` : 'context size unknown, not pinging'
+  else if (pinging) next = 'ping sent, waiting for its answer'
+  else {
+    const send = nextSendAt(s)
+    if (send.why === 'cold') next = `${isQuiet(now) ? 'quiet hours, ' : ''}no ping before the cache goes cold in ${fmtDur(warmAt + COLD_AFTER_MS - now)}`
+    else if (send.why === 'window') next = 'no ping before the window ends'
+    else if (send.why === 'quiet') next = 'quiet hours, no ping before the cache goes cold'
+    else { next = `ping in ${fmtDur(send.at - now)}`; pingAt = send.at }
+  }
   return { text: `bun-warmer · ${state} · ${fmtDur(s.expiresAt - now)} left · ${next}${fail}${stall}${dur}`, state, pingAt }
 }
 

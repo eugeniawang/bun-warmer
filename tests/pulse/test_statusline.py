@@ -36,6 +36,16 @@ class Segment(unittest.TestCase):
         s = state(statusText="bun-warmer · warm · 2h30m left · context size unknown, not pinging")
         self.assertEqual(sl.segment(s, NOW), "bun-warmer · warm · 2h10m left · context size unknown, not pinging")
 
+    def test_ping_in_flight_reason_is_shown_with_no_next_ping_time(self):
+        for next_ping in (None, 0):
+            s = state(
+                statusText="bun-warmer · warm · 2h10m left · ping sent, waiting for its answer",
+                nextPingAt=next_ping,
+                nextPingAtEpoch=next_ping,
+                nextPingAtEpochMs=next_ping,
+            )
+            self.assertTrue(sl.segment(s, NOW).endswith(" · ping sent, waiting for its answer"), sl.segment(s, NOW))
+
     def test_cold_after_an_hour_without_activity_or_good_ping(self):
         self.assertEqual(sl.segment(state(lastActivityAtEpoch=NOW - 61 * 60), NOW), "bun-warmer · cold · 2h10m left")
 
